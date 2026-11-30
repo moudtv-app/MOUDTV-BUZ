@@ -40,8 +40,8 @@ function fetchApi(): string {
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_FOLLOWLOCATION => true,
         CURLOPT_TIMEOUT        => 25,
-        CURLOPT_SSL_VERIFYPEER => false,
-        CURLOPT_SSL_VERIFYHOST => false,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
         CURLOPT_HTTPHEADER     => $headers,
         CURLOPT_ENCODING       => '', // لفك ضغط gzip تلقائياً
@@ -184,11 +184,37 @@ function parseData(string $text): array {
             continue;
         }
 
-        // الروابط
+        // الروابط: قد يتكرر نفس الكود في عدة أسطر، وكل سطر قد يحتوي
+        // على سيرفر واحد أو عدة سيرفرات. نجمعها بدلاً من استبدال السابقة.
         if (str_starts_with($line, '#EXTINF:-3')) {
             $code = getAttr($line, 'tvg-code');
             if ($code) {
-                $streams[$code] = extractUrlsAndHeaders($line);
+                $foundStreams = extractUrlsAndHeaders($line);
+                if (!isset($streams[$code])) {
+                    $streams[$code] = [];
+                }
+
+                foreach ($foundStreams as $stream) {
+                    $url = trim((string)($stream['url'] ?? ''));
+                    if ($url === '') continue;
+
+                    // منع تكرار الرابط نفسه مع دعم عدد غير محدود من السيرفرات.
+                    $alreadyExists = false;
+                    foreach ($streams[$code] as $existing) {
+                        if (($existing['url'] ?? '') === $url) {
+                            $alreadyExists = true;
+                            break;
+                        }
+                    }
+
+                    if (!$alreadyExists) {
+                        $stream['name'] = trim((string)($stream['name'] ?? ''));
+                        if ($stream['name'] === '') {
+                            $stream['name'] = 'Server ' . (count($streams[$code]) + 1);
+                        }
+                        $streams[$code][] = $stream;
+                    }
+                }
             }
         }
     }
@@ -236,22 +262,32 @@ function parseData(string $text): array {
 }
 
 // ============================================================
-// 5. تحويل البيانات إلى قائمة M3U
+// 5. إنشاء قائمة M3U
 // ============================================================
 function buildM3u(array $catalog): string {
     $out = ["#EXTM3U"];
     foreach ($catalog as $category => $group) {
         foreach (($group['items'] ?? []) as $item) {
-            $name = $item['name'] ?? trim(($item['team1'] ?? '') . ' × ' . ($item['team2'] ?? ''));
+            $streams = $item['streams'] ?? [];
+            if (!$streams) continue;
+
+            $name = $item['name'] ?? trim(($item['team1'] ?? '') . ' vs ' . ($item['team2'] ?? ''));
             if ($name === '') $name = 'قناة بدون اسم';
             $logo = $item['logo'] ?? $item['logo1'] ?? '';
-            foreach (($item['streams'] ?? []) as $stream) {
+            $code = (string)($item['code'] ?? '');
+            $groupTitle = (string)$category;
+
+            foreach ($streams as $index => $stream) {
                 $url = trim((string)($stream['url'] ?? ''));
                 if ($url === '' || !preg_match('~^https?://~i', $url)) continue;
-                $safeName = str_replace(['\"', "\r", "\n"], ["'", ' ', ' '], $name);
-                $safeGroup = str_replace(['\"', "\r", "\n"], ["'", ' ', ' '], (string)$category);
-                $safeLogo = str_replace(['\"', "\r", "\n"], ['', '', ''], (string)$logo);
-                $out[] = '#EXTINF:-1 tvg-name="' . $safeName . '"' . ($safeLogo !== '' ? ' tvg-logo="' . $safeLogo . '"' : '') . ' group-title="' . $safeGroup . '",' . $safeName;
+                $streamName = $name . (count($streams) > 1 ? ' - ' . (($stream['name'] ?? ('Server ' . ($index + 1))) ) : '');
+                $attrs = ' tvg-name="' . m3uEscape($name) . '"';
+                if ($code !== '') $attrs .= ' tvg-id="' . m3uEscape($code) . '"';
+                if ($logo !== '') $attrs .= ' tvg-logo="' . m3uEscape($logo) . '"';
+                $attrs .= ' group-title="' . m3uEscape($groupTitle) . '"';
+                $out[] = '#EXTINF:-1' . $attrs . ',' . m3uEscape($streamName);
+
+                // خيارات VLC للهيدرات التي استخرجها السكريبت
                 $headers = $stream['headers'] ?? [];
                 if (!empty($headers['Referer'])) $out[] = '#EXTVLCOPT:http-referrer=' . $headers['Referer'];
                 if (!empty($headers['Origin'])) $out[] = '#EXTVLCOPT:http-origin=' . $headers['Origin'];
@@ -263,32 +299,46 @@ function buildM3u(array $catalog): string {
     return implode("\n", $out) . "\n";
 }
 
-// ============================================================
-// 6. تشغيل GitHub Actions من سطر الأوامر لإنشاء playlist.m3u
-// ============================================================
-if (PHP_SAPI === 'cli') {
+function m3uEscape(string $value): string {
+    return str_replace(["\r", "\n", '"'], ['', '', "'"], $value);
+}
+
+// عند تشغيل الملف من GitHub Actions عبر CLI: php index.php --m3u
+if (PHP_SAPI === 'cli' && in_array('--m3u', $argv ?? [], true)) {
     try {
-        $raw = fetchApi();
-        $catalog = parseData($raw);
+        $catalog = parseData(fetchApi());
         $playlist = buildM3u($catalog);
-        $target = $argv[1] ?? (__DIR__ . '/playlist.m3u');
-        if (count(explode("\n", trim($playlist))) <= 1) {
-            throw new Exception('لم يتم العثور على روابط بث صالحة؛ تم إيقاف التحديث لحماية القائمة القديمة.');
+        $target = __DIR__ . '/playlist.m3u';
+        if (file_put_contents($target, $playlist, LOCK_EX) === false) {
+            throw new RuntimeException('تعذر حفظ playlist.m3u');
         }
-        if (file_put_contents($target, $playlist) === false) {
-            throw new Exception('تعذر حفظ ملف M3U: ' . $target);
-        }
-        echo 'تم إنشاء ' . $target . ' بنجاح (' . (substr_count($playlist, '#EXTINF:')) . ' رابط بث).\n';
+        fwrite(STDOUT, 'تم إنشاء playlist.m3u بنجاح. عدد الأسطر: ' . count(explode("\n", $playlist)) . PHP_EOL);
+        exit(0);
     } catch (Throwable $e) {
         fwrite(STDERR, 'ERROR: ' . $e->getMessage() . PHP_EOL);
         exit(1);
     }
-    exit(0);
 }
 
 // ============================================================
-// 7. معالجة الطلبات (API Routing)
+// 5. معالجة الطلبات (API Routing)
 // ============================================================
+if (isset($_GET['action']) && $_GET['action'] === 'm3u') {
+    try {
+        $catalog = parseData(fetchApi());
+        $playlist = buildM3u($catalog);
+        header('Content-Type: audio/x-mpegurl; charset=utf-8');
+        header('Content-Disposition: inline; filename="moudtv.m3u"');
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        echo $playlist;
+    } catch (Throwable $e) {
+        http_response_code(502);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo 'تعذر إنشاء قائمة M3U: ' . $e->getMessage();
+    }
+    exit;
+}
+
 if (isset($_GET['action']) && $_GET['action'] === 'api') {
     header('Content-Type: application/json; charset=utf-8');
     try {
@@ -426,6 +476,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'api') {
                             ${ch.logo ? `<img src="${ch.logo}">` : ''}
                             <div class="ch-name">${ch.name}</div>
                         </div>
+                        <div style="color:#8bc34a;font-size:12px;margin:0 0 8px;">
+                            🖧 ${Array.isArray(ch.streams) ? ch.streams.length : 0} سيرفر متاح
+                        </div>
                         ${renderStreams(ch.streams)}
                     </div>`;
                 }
@@ -444,10 +497,11 @@ if (isset($_GET['action']) && $_GET['action'] === 'api') {
             }
 
             let html = '';
-            for (const s of streams) {
+            for (let i = 0; i < streams.length; i++) {
+                const s = streams[i];
                 html += '<div class="stream-box">';
                 html += `<div class="stream-row">
-                            <span class="stream-label">[${s.name}]</span>
+                            <span class="stream-label">[${s.name || ('Server ' + (i + 1))}] <span style="color:#888">(${i + 1}/${streams.length})</span></span>
                             <div>
                                 <button class="btn" onclick="copyUrl('${s.url}')">📋 نسخ</button>
                                 <a href="${s.url}" target="_blank" class="btn" style="background:#8bc34a;">▶ فتح</a>
