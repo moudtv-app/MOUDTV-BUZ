@@ -1,0 +1,42 @@
+name: Update M3U playlist
+
+on:
+  schedule:
+    # Algeria time (UTC+1): 01:00, 09:00, 17:00
+    - cron: '0 0,8,16 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-m3u-playlist
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl
+
+      - name: Generate M3U playlist
+        run: php index.php playlist.m3u
+
+      - name: Commit updated playlist
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add playlist.m3u
+          if git diff --cached --quiet; then
+            echo "Playlist unchanged; no commit needed."
+          else
+            git commit -m "Update M3U playlist"
+            git push
+          fi
